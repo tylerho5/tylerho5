@@ -1,6 +1,7 @@
 """Draws the README's floating PR factories. Run `python3 factory.py` to rewrite day.svg and night.svg."""
 import heapq
 import math
+from itertools import groupby
 
 W, H, C = 1240, 1120, 40
 BEAT = 1.05          # seconds per conveyor step
@@ -62,7 +63,11 @@ def tone(c, k):
 
 
 def poly(ps, fill, extra=""):
-    return f'<polygon points="{pts(ps)}" fill="{fill}" {extra}/>'
+    return f'<path d="M{pts(ps)}Z" fill="{fill}" {extra}/>'
+
+
+def tile_path(x0, y0, x1, y1):
+    return "M" + pts([iso(x0, y0), iso(x1, y0), iso(x1, y1), iso(x0, y1)]) + "Z"
 
 
 def top(x0, y0, x1, y1, z, fill, extra=""):
@@ -89,7 +94,10 @@ def cbox(x, y, z, w, l, h, col):
 
 
 def g(body, style="", extra=""):
-    return f'<g{f" style={chr(34)}{style}{chr(34)}" if style else ""} {extra}>{body}</g>'
+    if not style and not extra:
+        return body
+    attrs = (f' style="{style}"' if style else "") + (" " + extra if extra else "")
+    return f'<g{attrs}>{body}</g>'
 
 
 def at(p, body, k=1):
@@ -182,14 +190,24 @@ def paint_order(things):
     out = []
     while ready:
         i = heapq.heappop(ready)[1]
-        out.append(things[i][1])
+        out.append(things[i])
         for j in after[i]:
             waits[j] -= 1
             if not waits[j]:
                 heapq.heappush(ready, key(j))
     if len(out) != n:
         raise ValueError("objects block each other in a circle")
-    return "".join(out)
+    # Only adjacent belt loads with identical motion and clipping can travel as one layer.
+    layers = []
+    for motion, items in groupby(out, key=lambda item: item[3]):
+        body = "".join(item[1] for item in items)
+        if motion:
+            step, clip = motion
+            body = g(body, step)
+            if clip:
+                body = g(body, extra=clip)
+        layers.append(body)
+    return "".join(layers)
 
 
 class Sheet:
@@ -204,7 +222,9 @@ class Sheet:
         if body not in self.names:
             self.names[body] = f"k{len(self.names)}"
             self.css.append(f"@keyframes {self.names[body]}{{{body}}}")
-        return f"animation:{self.names[body]} {beats * BEAT:.4f}s {ease} {((start - OPENING_BEAT) % beats - beats) * BEAT:.4f}s infinite"
+        duration = round(beats * BEAT, 4)
+        delay = round(((start - OPENING_BEAT) % beats - beats) * BEAT, 4)
+        return f"animation:{self.names[body]} {duration}s {ease} {delay}s infinite"
 
     def clip(self, ps):
         self.defs.append(f'<clipPath id="c{len(self.defs)}"><polygon points="{pts(ps)}"/></clipPath>')
@@ -220,12 +240,12 @@ class Island:
         self.s, self.t, self.tag, self.tiles, self.cycle = sheet, theme, tag, tiles, cycle
         self.anim, self.clip = sheet.anim, sheet.clip
         self.ground, self.things, self.over = [], [], []
-        self.cast, self.contact = [], []
+        self.cast, self.contact, self.deck_shadow = [], [], ""
         self.land(pads)
         self.symbols()
 
-    def put(self, bounds, body, moving=False):
-        self.things.append((bounds, body, moving))
+    def put(self, bounds, body, moving=False, motion=None):
+        self.things.append((bounds, body, moving, motion))
 
     def svg(self):
         # Clip both shadow passes to the island, including the gap under the bridge.
@@ -238,7 +258,8 @@ class Island:
                 end += 1
             outline.append(top(x, y, end, y + 1, 0, "white"))
         self.s.defs.append(f'<clipPath id="{self.tag}land">{"".join(outline)}</clipPath>')
-        shadows = g("".join(self.cast), f'opacity:{self.t["so"]}') + g("".join(self.contact), "opacity:.16")
+        cast = f'<path d="{"".join(self.cast)}" fill="#12182e"/>' + self.deck_shadow
+        shadows = g(cast, f'opacity:{self.t["so"]}') + f'<path d="{"".join(self.contact)}" fill="#17182c" fill-opacity=".16"/>'
         return ("".join(self.ground) + g(shadows, extra=f'clip-path="url(#{self.tag}land)"')
                 + paint_order(self.things) + "".join(self.over))
 
@@ -273,15 +294,17 @@ class Island:
                 for i, length in enumerate((.72, 1.22, .45)):
                     u = x + .16 + .19 * i
                     self.ground.append(facey(u, u + .17, y + 1, -length, -.08, t["leaf2" if i == 1 else "leaf"]))
+        floors = {}
         for x, y in order:
             a, b = ("pad", "pad2") if any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in pads) else ("grass", "grass2")
-            self.ground.append(top(x, y, x + 1, y + 1, 0, t[a] if (x + y) % 2 else t[b]))
+            floors.setdefault(t[a] if (x + y) % 2 else t[b], []).append(tile_path(x, y, x + 1, y + 1))
+        self.ground.extend(f'<path d="{"".join(tiles)}" fill="{color}"/>' for color, tiles in floors.items())
 
     def shadow(self, x0, y0, x1, y1, height=1):
         dx, dy = height * .58, height * .12
-        self.cast.append(poly([iso(x0, y0), iso(x1, y0), iso(x1 + dx, y0 + dy), iso(x1 + dx, y1 + dy),
-                               iso(x0 + dx, y1 + dy), iso(x0, y1)], "#12182e"))
-        self.contact.append(top(x0 - .06, y0 - .06, x1 + .11, y1 + .12, 0, "#17182c"))
+        self.cast.append("M" + pts([iso(x0, y0), iso(x1, y0), iso(x1 + dx, y0 + dy), iso(x1 + dx, y1 + dy),
+                                   iso(x0 + dx, y1 + dy), iso(x0, y1)]) + "Z")
+        self.contact.append(tile_path(x0 - .06, y0 - .06, x1 + .11, y1 + .12))
 
     def pool(self, x, y, r, col="warm", o=.4):
         if self.t["glow"]:
@@ -341,10 +364,13 @@ class Island:
             if x0 >= x1 or y0 >= y1:
                 continue
             a, b = show if i == 1 else 0, hide if i == len(path) - 1 else 1
-            seen = self.anim(window([(s + a, s + b) for s in slots], self.cycle), self.cycle, beat + i)
             there = tr(iso(bx - ax, by - ay))
             step = self.anim([(0, f"transform:none;{GLIDE}"), (MOVE, there), (1, there)], 1)
-            self.put((x0, y0, Z, x1, y1, Z + .72), g(at(iso(ax, ay), g(self.use(sym), step)), seen, clip), True)
+            block = at(iso(ax, ay), self.use(sym))
+            if a or b != 1 or len(slots) != self.cycle:
+                spans = [(s + a, s + b) for s in slots]
+                block = g(block, self.anim(window(spans, self.cycle), self.cycle, beat + i))
+            self.put((x0, y0, Z, x1, y1, Z + .72), block, moving=True, motion=(step, clip))
 
     def mouth(self, x=None, y=None, mid=0):
         """Clip for blocks leaving a building through its x or y side."""
@@ -484,7 +510,7 @@ class Island:
             self.shadow(x - .38, y - .38, x + .38, y + .38)
         self.put((x - .38, y - .38, z, x + .38, y + .38, z + .72), at(iso(x, y, z - Z), self.use(sym)))
 
-    def rack(self, x, y, k):
+    def rack(self, x, y, k, lights):
         t = self.t
         s = box(x, y, 0, x + .9, y + 1, 2.3, t["dark"])
         for r in range(6):
@@ -494,8 +520,8 @@ class Island:
                 on = (k * 5 + r * 3 + j * 2) % 7
                 st = self.anim([(0, "opacity:1"), (.5 + on * .2, "opacity:1"), (.52 + on * .2, "opacity:.15"),
                                 (1 + on * .25, "opacity:.15"), (1.02 + on * .25, "opacity:1"), (4, "opacity:1")], 4, on * .6)
-                s += facey(x + .17 + j * .15, x + .26 + j * .15, y + 1, z + .07, z + .15,
-                           t["led"] if (r + k + j) % 5 else t["yellow"], f'style="{st}"')
+                lights.setdefault(st, []).append(facey(x + .17 + j * .15, x + .26 + j * .15, y + 1, z + .07, z + .15,
+                                                    t["led"] if (r + k + j) % 5 else t["yellow"]))
         self.shadow(x, y, x + .9, y + 1, 2.3)
         self.put((x, y, 0, x + .9, y + 1, 2.3), s)
 
@@ -563,8 +589,10 @@ class Home(Island):
         self.desk(-1.2, -.75)
         self.rocket(6.6, -1.6)
         self.smithy(4.38, 6.45)
+        lights = {}
         for k in range(4):
-            self.rack(-2.9 + k * 1.05, -4.7, k)
+            self.rack(-2.9 + k * 1.05, -4.7, k, lights)
+        self.put((-2.9, -3.7, 0, 1.15, -3.7, 2.3), "".join(g("".join(dots), st) for st, dots in lights.items()))
         self.sleeper(-7.4, -.6)
         self.stroll(-4.2, -1.6, 3.75)
         for x, y, s, kind in ((-7.3, -3.6, 1.15, "pine"), (-5.7, -4.3, .95, "round"), (-8.2, -2.4, .9, "pine"), (-4.3, -4.2, .8, "pine"),
@@ -600,14 +628,16 @@ class Home(Island):
         rejected = range(0, self.cycle, REVIEW_INTERVAL)
         good = [s for s in range(self.cycle) if s not in rejected]
         # Reserve a gap in the issue feed exactly when each returned box turns onto the main belt.
-        gaps = []
+        gaps, returns = [], {}
         for slot in rejected:
             forge = slot == 0
             departure = REVIEW + slot + (FORGE_RETURN if forge else DIRECT_RETURN)
             gaps.append((departure + len(back) - 2 - JOIN) % self.cycle)
             symbol = "fixed" if forge else "sent"
-            self.ride(symbol, back, departure - 1)
-            self.ride(symbol, cells(JOIN, -2), departure + len(back) - 2, hi=(coder[0], 99))
+            returns.setdefault(symbol, []).append(departure)
+        for symbol, slots in returns.items():
+            self.ride(symbol, back, -1, slots)
+            self.ride(symbol, cells(JOIN, -2), len(back) - 2, slots, hi=(coder[0], 99))
         gaps.sort()
         assert len(set(gaps)) == len(gaps) and set(gaps).issubset(good)
         self.ride("issue", cells(-7, -2), -7, [s for s in range(self.cycle) if s not in gaps], lo=(inbox[1], -99), hi=(coder[0], 99),
@@ -1196,7 +1226,7 @@ def tram(sheet, t, mill, loop, placements):
         deck_x, deck_y = side * .37 - .36, -side * .37 - .36
         w, l = 3.52 - side * .36, 3.52 + side * .36
         shadow = top(deck_x - w / 2, deck_y - l / 2, deck_x + w / 2, deck_y + l / 2, 0, "#10192d")
-        island.cast.append(at((px + (base - deck) * .46 / scale, py + (base - deck) * .35 / scale), shadow, .66 / scale))
+        island.deck_shadow = at((px + (base - deck) * .46 / scale, py + (base - deck) * .35 / scale), shadow, .66 / scale)
         dock = (cbox(0, 0, -height, 1.04, 1.04, .19, t["dark"])
                 + cbox(0, 0, -height + .19, .74, .74, height - .88, t["steel"])
                 + cbox(0, 0, -.69, .74, .74, .16, tone(t["steel"], -.3))
